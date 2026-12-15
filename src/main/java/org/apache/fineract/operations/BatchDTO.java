@@ -34,6 +34,11 @@ public class BatchDTO {
 
     private BigDecimal failedAmount;
 
+    /** Transfers whose outcome is unknown: an operator has to decide. Counted in total, not in the others (PHEE-477). */
+    private Long unknown;
+
+    private BigDecimal unknownAmount;
+
     private String file;
 
     private String notes;

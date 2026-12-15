@@ -223,8 +223,8 @@ public class BatchApi {
         PageRequest pager = QueryParams.page(pageNo, pageSize, Sort.unsorted());
         String wanted = status.toUpperCase(java.util.Locale.ROOT);
         boolean all = "ALL".equals(wanted);
-        if (!all && !List.of("COMPLETED", "IN_PROGRESS", "FAILED").contains(wanted)) {
-            throw QueryParams.badRequest("status must be ALL, COMPLETED, IN_PROGRESS or FAILED");
+        if (!all && !List.of("COMPLETED", "IN_PROGRESS", "FAILED", "UNKNOWN", "EXCEPTION").contains(wanted)) {
+            throw QueryParams.badRequest("status must be ALL, COMPLETED, IN_PROGRESS, FAILED, UNKNOWN or EXCEPTION");
         }
         // A Mojaloop batch has its transfers under the sub-batch IDs, a closedloop batch under the parent batchId even
         // when it has sub-batch rows. The status filter always queried the parent, so status=FAILED listed nothing for
@@ -299,11 +299,12 @@ public class BatchApi {
 
         return (ResponseEntity<T>) new ResponseEntity<>(response, HttpStatus.OK);
     }
-    private void saveBatch(Batch batch,Long completed,Long ongoing,Long failed,
+    private void saveBatch(Batch batch,Long completed,Long ongoing,Long failed,Long unknown,
                            Long totalTransfers,BigDecimal totalAmount,BigDecimal totalCompletedAmount,
-                           BigDecimal totalOngoingAmount,BigDecimal totalFailedAmount){
+                           BigDecimal totalOngoingAmount,BigDecimal totalFailedAmount,BigDecimal totalUnknownAmount){
         String before = figures(batch);
-        saveFigures(batch, completed, ongoing, failed, totalTransfers, totalAmount, totalCompletedAmount, totalOngoingAmount, totalFailedAmount);
+        saveFigures(batch, completed, ongoing, failed, unknown, totalTransfers, totalAmount, totalCompletedAmount,
+                totalOngoingAmount, totalFailedAmount, totalUnknownAmount);
         saveIfChanged(batch, before);
     }
 
@@ -340,9 +341,12 @@ public class BatchApi {
         return amount == null ? BigDecimal.ZERO : amount;
     }
 
-    private void saveFigures(Batch batch,Long completed,Long ongoing,Long failed,
+    private void saveFigures(Batch batch,Long completed,Long ongoing,Long failed,Long unknown,
                            Long totalTransfers,BigDecimal totalAmount,BigDecimal totalCompletedAmount,
-                           BigDecimal totalOngoingAmount,BigDecimal totalFailedAmount){
+                           BigDecimal totalOngoingAmount,BigDecimal totalFailedAmount,BigDecimal totalUnknownAmount){
+        // not stored (no column): the summary of this read reports them (PHEE-477)
+        batch.setUnknown(unknown);
+        batch.setUnknownAmount(stored(totalUnknownAmount));
         batch.setCompleted(completed);
         batch.setFailed(failed);
         batch.setOngoing(ongoing);
@@ -358,15 +362,16 @@ public class BatchApi {
         if (batch.getCompletedAt() == null && totalTransfers > 0 && ongoing == 0) {
             batch.setCompletedAt(new Date());
         }
-        batch.setStatus(statusOf(batch, completed, ongoing, failed, totalTransfers));
+        batch.setStatus(statusOf(batch, completed, ongoing, failed, unknown, totalTransfers));
     }
 
     /**
      * A batch whose flow ended at a failure (the importer's note) is FAILED, whatever its transfers say: one that failed
      * before any transfer started has 0 of 0 completed, and was stored as COMPLETED (PHEE-512). Otherwise as
-     * before: all completed, some ongoing, or some failed; with none of those, the status is left as it is.
+     * before: all completed, some ongoing, some whose outcome is unknown (an operator has to decide, PHEE-477), or some
+     * failed; with none of those, the status is left as it is.
      */
-    static BatchStatus statusOf(Batch batch, Long completed, Long ongoing, Long failed, Long totalTransfers) {
+    static BatchStatus statusOf(Batch batch, Long completed, Long ongoing, Long failed, Long unknown, Long totalTransfers) {
         if (BatchFlow.failed(batch)) {
             return BatchStatus.FAILED;
         }
@@ -374,6 +379,8 @@ public class BatchApi {
             return BatchStatus.COMPLETED;
         } else if (ongoing > 0) {
             return BatchStatus.IN_PROGRESS;
+        } else if (unknown > 0) {
+            return BatchStatus.UNKNOWN;
         } else if (failed > 0) {
             return BatchStatus.FAILED;
         }
@@ -432,6 +439,9 @@ public class BatchApi {
         response.setResultGeneratedAt(resultGeneratedAt(batch));
         response.setModes(modes);
         response.setPurpose("Unknown purpose");
+        long unknown = batch.getUnknown() != null ? batch.getUnknown() : 0L;
+        response.setUnknown(unknown);
+        response.setUnknownAmount(orZero(batch.getUnknownAmount()));
 
         if (BatchFlow.failed(batch)) {
             // the batch flow itself failed (importer note), whatever its transfers say
@@ -440,6 +450,9 @@ public class BatchApi {
             response.setStatus("COMPLETED");
         } else if (batch.getOngoing() != 0 && batch.getCompletedAt() == null) {
             response.setStatus("Pending");
+        } else if (unknown > 0) {
+            // not finished: an operator has to decide some transfers (PHEE-477)
+            response.setStatus("UNKNOWN");
         } else if (batch.getFailed() != null && batch.getFailed() > 0) {
             response.setStatus("Failed");
         } else {
@@ -464,10 +477,12 @@ public class BatchApi {
         Long failed = 0L;
         Long total = 0L;
         Long ongoing = 0L;
+        Long unknown = 0L;
         BigDecimal totalAmount = BigDecimal.ZERO;
         BigDecimal completedAmount = BigDecimal.ZERO;
         BigDecimal ongoingAmount = BigDecimal.ZERO;
         BigDecimal failedAmount = BigDecimal.ZERO;
+        BigDecimal unknownAmount = BigDecimal.ZERO;
         List<Transfer> transfers = null;
         if(batch.getSubBatchId()!=null){
             transfers = transferRepository.findAllByBatchId(batch.getSubBatchId());
@@ -507,6 +522,10 @@ public class BatchApi {
                 } else if (TransferStatus.FAILED.equals(transfer.getStatus())) {
                     failed++;
                     failedAmount = failedAmount.add(amount);
+                } else if (TransferStatus.UNKNOWN.equals(transfer.getStatus())) {
+                    // the switch's answer is unknown: counted on its own, not as ongoing or failed (PHEE-477)
+                    unknown++;
+                    unknownAmount = unknownAmount.add(amount);
                 } else if (TransferStatus.IN_PROGRESS.equals(transfer.getStatus())) {
                     if (transfer.getCompletedAt() == null || transfer.getCompletedAt().toString().isEmpty()) {
                         ongoing++;
@@ -523,7 +542,8 @@ public class BatchApi {
         // transfers, rewrites the file (PHEE-504).
         boolean finished = total > 0 && ongoing == 0 && !anyUnfinished;
         String countsBefore = countsOf(batch);
-        saveFigures(batch, completed, ongoing, failed, total, totalAmount, completedAmount, ongoingAmount, failedAmount);
+        saveFigures(batch, completed, ongoing, failed, unknown, total, totalAmount, completedAmount, ongoingAmount, failedAmount,
+                unknownAmount);
         boolean noFile = batch.getResult_file() == null || batch.getResult_file().isEmpty();
         if (finished && (noFile || !countsBefore.equals(countsOf(batch)))) {
             String file = createDetailsFile(transfers);
@@ -543,6 +563,8 @@ public class BatchApi {
         Long subBatchCompleted = 0L;
         Long subBatchOngoing = 0L;
         Long subBatchTotal = 0L;
+        Long subBatchUnknown = 0L;
+        BigDecimal unknownAmount = BigDecimal.ZERO;
 
         BigDecimal totalAmount = BigDecimal.ZERO;
         BigDecimal completedAmount = BigDecimal.ZERO;
@@ -573,6 +595,11 @@ public class BatchApi {
                 subBatchOngoing += bt.getOngoing();
                 ongoingAmount = ongoingAmount.add(orZero(bt.getOngoingAmount()));
             }
+            if (bt.getUnknown() != null) {
+                // set when this read evaluated the sub-batch; the count isn't stored
+                subBatchUnknown += bt.getUnknown();
+                unknownAmount = unknownAmount.add(orZero(bt.getUnknownAmount()));
+            }
             if (bt.getTotalTransactions() != null) {
                 subBatchTotal += bt.getTotalTransactions();
                 totalAmount = totalAmount.add(orZero(bt.getTotalAmount()));
@@ -591,8 +618,8 @@ public class BatchApi {
             ongoingAmount = ongoingAmount.add(own.ongoingAmount());
             totalAmount = totalAmount.add(own.totalAmount());
         }
-        saveBatch(parentBatch,subBatchCompleted,subBatchOngoing,subBatchFailed,subBatchTotal,
-                totalAmount,completedAmount,ongoingAmount,failedAmount);
+        saveBatch(parentBatch,subBatchCompleted,subBatchOngoing,subBatchFailed,subBatchUnknown,subBatchTotal,
+                totalAmount,completedAmount,ongoingAmount,failedAmount,unknownAmount);
         return  parentBatch;
     }
 
@@ -716,7 +743,8 @@ public class BatchApi {
         }
         Batch parentBatchSummary = null;
         if(batches.size()==1){
-            parentBatchSummary = batch;
+            // the row evaluated above, which carries the unknown counts this read worked out (not stored)
+            parentBatchSummary = batches.get(0);
         } else if (subBatchCountedFromParent && parentBatch != null) {
             // Each such sub-batch counted all of the parent's transfers, so adding the sub-batches up would count every
             // transfer once per sub-batch. The parent row was evaluated from its own transfers above: use that.
