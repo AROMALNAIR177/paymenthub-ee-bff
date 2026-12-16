@@ -12,6 +12,7 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Table;
+import jakarta.persistence.Transient;
 import java.math.BigDecimal;
 import java.util.Date;
 
@@ -58,6 +59,17 @@ public class Batch extends AbstractPersistableCustom<Long> {
 
     @Column(name = "COMPLETED_AMOUNT")
     private BigDecimal completedAmount;
+
+    /**
+     * Transfers whose outcome is unknown (TransferStatus.UNKNOWN): Payment Hub doesn't know whether the switch
+     * committed them, and an operator has to decide. Worked out by the batch summary on each read, not stored: the
+     * batches table has no column for it (PHEE-477).
+     */
+    @Transient
+    private Long unknown;
+
+    @Transient
+    private BigDecimal unknownAmount;
 
     @Column(name = "RESULT_FILE")
     private String result_file;

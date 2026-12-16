@@ -206,6 +206,48 @@ class BatchApiSubBatchTotalsTest {
         assertEquals(0, saves.get());
     }
 
+    /** PHEE-477: an UNKNOWN transfer is counted on its own, and the batch isn't reported finished. */
+    @Test
+    void unknownTransfersAreCountedSeparately() throws Exception {
+        List<Batch> rows = List.of(batch(null));
+        List<Transfer> transfers = List.of(transfer(TransferStatus.COMPLETED, "10"), transfer(TransferStatus.UNKNOWN, "20"),
+                transfer(TransferStatus.UNKNOWN, "5"), transfer(TransferStatus.FAILED, "30"));
+
+        BatchDTO summary = summarise(rows, Map.of(BATCH_ID, transfers));
+
+        assertEquals(4L, summary.getTotal());
+        assertEquals(1L, summary.getSuccessful());
+        assertEquals(1L, summary.getFailed());
+        assertEquals(0L, summary.getOngoing());
+        assertEquals(2L, summary.getUnknown());
+        assertEquals(0, new BigDecimal("25").compareTo(summary.getUnknownAmount()));
+        assertEquals("UNKNOWN", summary.getStatus());
+    }
+
+    @Test
+    void unknownTransfersInSubBatchesAreAddedUp() throws Exception {
+        List<Batch> rows = List.of(batch(null), batch("S1"), batch("S2"));
+        Map<String, List<Transfer>> transfersByBatchId = Map.of("S1",
+                List.of(transfer(TransferStatus.UNKNOWN, "10"), transfer(TransferStatus.COMPLETED, "20")), "S2",
+                List.of(transfer(TransferStatus.UNKNOWN, "30")), BATCH_ID, List.of());
+
+        BatchDTO summary = summarise(rows, transfersByBatchId);
+
+        assertEquals(3L, summary.getTotal());
+        assertEquals(1L, summary.getSuccessful());
+        assertEquals(2L, summary.getUnknown());
+        assertEquals(0, new BigDecimal("40").compareTo(summary.getUnknownAmount()));
+        assertEquals("UNKNOWN", summary.getStatus());
+    }
+
+    @Test
+    void aBatchWithNoUnknownTransfersReportsZero() throws Exception {
+        BatchDTO summary = summarise(List.of(batch(null)), Map.of(BATCH_ID, List.of(transfer(TransferStatus.COMPLETED, "10"))));
+
+        assertEquals(0L, summary.getUnknown());
+        assertEquals(0, BigDecimal.ZERO.compareTo(summary.getUnknownAmount()));
+    }
+
     private static BatchDTO summarise(List<Batch> rows, Map<String, List<Transfer>> transfersByBatchId) throws Exception {
         return summarise(rows, transfersByBatchId, new AtomicInteger());
     }
